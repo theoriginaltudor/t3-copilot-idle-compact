@@ -344,10 +344,10 @@ describe("evaluateThreads guards", () => {
   const completedMs = Date.parse(completedAt);
   const instances = new Set(["github-copilot"]);
 
-  it("marks a thread eligible inside the 4m00s..4m45s window when tokens >= 200k", () => {
+  it("marks a thread eligible inside the 3m30s..4m45s window when tokens >= 150k", () => {
     const t3Db = new DatabaseSync(":memory:");
     createT3Schema(t3Db);
-    seedCopilotThread(t3Db, { completedAt, usedTokens: 200_000 });
+    seedCopilotThread(t3Db, { completedAt, usedTokens: 150_000 });
 
     const res = evaluateThreads({
       t3Db,
@@ -355,13 +355,13 @@ describe("evaluateThreads guards", () => {
       copilotInstances: instances,
       state: { version: 1, threads: {} },
       config: DEFAULT_CONFIG,
-      nowMs: completedMs + 250_000, // 4m10s
+      nowMs: completedMs + 215_000, // 3m35s
     });
 
     assert.equal(res.length, 1);
     assert.equal(res[0].eligible, true);
     assert.equal(res[0].reason, "eligible");
-    assert.equal(res[0].usedTokens, 200_000);
+    assert.equal(res[0].usedTokens, 150_000);
     assert.equal(res[0].idleSource, "t3.completedAt");
     t3Db.close();
   });
@@ -509,10 +509,10 @@ describe("evaluateThreads guards", () => {
     copilotDb.close();
   });
 
-  it("skips threads below 200k minTokens, not idle enough, or past cache expiry", () => {
+  it("skips threads below 150k minTokens, not idle enough, or past cache expiry", () => {
     const t3Db = new DatabaseSync(":memory:");
     createT3Schema(t3Db);
-    seedCopilotThread(t3Db, { threadId: "t-small", completedAt, usedTokens: 180_000 });
+    seedCopilotThread(t3Db, { threadId: "t-small", completedAt, usedTokens: 140_000 });
     seedCopilotThread(t3Db, { threadId: "t-big", completedAt, usedTokens: 300_000 });
 
     // Too early (3m00s)
@@ -685,6 +685,130 @@ describe("evaluateThreads guards", () => {
     assert.equal(res.find((x) => x.threadId === "t-merge-back").reason, "pending_work_or_approval");
     t3Db.close();
   });
+
+  it("prefers run-matched Copilot billed tokens over undercounted t3.contextUsage", () => {
+    const t3Db = new DatabaseSync(":memory:");
+    const copilotDb = new DatabaseSync(":memory:");
+    createT3Schema(t3Db);
+    createCopilotSchema(copilotDb);
+
+    seedCopilotThread(t3Db, {
+      threadId: "t-gemini-undercount",
+      requestedAt: "2026-11-23T01:59:45.000Z",
+      completedAt: "2026-11-23T02:00:00.000Z",
+      usedTokens: 142_000,
+      nativeSessionId: "sess-gemini-undercount",
+    });
+
+    copilotDb
+      .prepare(
+        `INSERT INTO assistant_usage_events
+         (session_id, turn_index, agent_id, parent_tool_call_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, duration_ms, initiator, created_at)
+         VALUES ('sess-gemini-undercount', 4, NULL, NULL, 'gemini-4-neon', 156000, 2000, 150000, 0, 12000, 'agent', '2026-11-23T02:00:00.000Z')`,
+      )
+      .run();
+
+    const res = evaluateThreads({
+      t3Db,
+      copilotDb,
+      copilotInstances: instances,
+      state: { version: 1, threads: {} },
+      config: DEFAULT_CONFIG,
+      nowMs: completedMs + 215_000,
+    });
+
+    assert.equal(res.length, 1);
+    assert.equal(res[0].eligible, true);
+    assert.equal(res[0].usedTokens, 158_000);
+    assert.equal(res[0].tokenSource, "copilot.sessionStore");
+    assert.equal(res[0].idleSource, "copilot.lastRequestStart");
+    t3Db.close();
+    copilotDb.close();
+  });
+
+  it("does not override t3.contextUsage with stale, compaction, or zero-prompt session-store rows", () => {
+    const t3Db = new DatabaseSync(":memory:");
+    const copilotDb = new DatabaseSync(":memory:");
+    createT3Schema(t3Db);
+    createCopilotSchema(copilotDb);
+
+    // 1. Stale session-store event (2h earlier) must not override t3.contextUsage
+    seedCopilotThread(t3Db, {
+      threadId: "t-stale-usage",
+      requestedAt: "2026-11-23T01:59:45.000Z",
+      completedAt: "2026-11-23T02:00:00.000Z",
+      usedTokens: 120_000,
+      nativeSessionId: "sess-stale-usage",
+    });
+    copilotDb
+      .prepare(
+        `INSERT INTO assistant_usage_events
+         (session_id, turn_index, agent_id, parent_tool_call_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, duration_ms, initiator, created_at)
+         VALUES ('sess-stale-usage', 1, NULL, NULL, 'gemini-4-neon', 300000, 1000, 280000, 0, 10000, 'agent', '2026-11-23T00:00:00.000Z')`,
+      )
+      .run();
+
+    // 2. Matched compaction event must not override t3.contextUsage
+    seedCopilotThread(t3Db, {
+      threadId: "t-compaction-usage",
+      requestedAt: "2026-11-23T01:59:40.000Z",
+      completedAt: "2026-11-23T02:00:00.000Z",
+      usedTokens: 45_000,
+      nativeSessionId: "sess-compaction-usage",
+    });
+    copilotDb
+      .prepare(
+        `INSERT INTO assistant_usage_events
+         (session_id, turn_index, agent_id, parent_tool_call_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, duration_ms, initiator, created_at)
+         VALUES ('sess-compaction-usage', 2, NULL, NULL, 'gemini-4-neon', 250000, 1200, 240000, 0, 8000, 'compaction', '2026-11-23T02:00:00.000Z')`,
+      )
+      .run();
+
+    // 3. Matched output-only event (promptTokens === 0) must not override t3.contextUsage
+    seedCopilotThread(t3Db, {
+      threadId: "t-output-only",
+      requestedAt: "2026-11-23T01:59:50.000Z",
+      completedAt: "2026-11-23T02:00:00.000Z",
+      usedTokens: 180_000,
+      nativeSessionId: "sess-output-only",
+    });
+    copilotDb
+      .prepare(
+        `INSERT INTO assistant_usage_events
+         (session_id, turn_index, agent_id, parent_tool_call_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, duration_ms, initiator, created_at)
+         VALUES ('sess-output-only', 3, NULL, NULL, 'gemini-4-neon', 0, 800, 0, 0, 5000, 'agent', '2026-11-23T02:00:00.000Z')`,
+      )
+      .run();
+
+    const res = evaluateThreads({
+      t3Db,
+      copilotDb,
+      copilotInstances: instances,
+      state: { version: 1, threads: {} },
+      config: DEFAULT_CONFIG,
+      nowMs: completedMs + 225_000,
+    });
+
+    const stale = res.find((x) => x.threadId === "t-stale-usage");
+    assert.equal(stale.usedTokens, 120_000);
+    assert.equal(stale.tokenSource, "t3.contextUsage");
+    assert.equal(stale.eligible, false);
+    assert.match(stale.reason, /^below_min_tokens/);
+
+    const compaction = res.find((x) => x.threadId === "t-compaction-usage");
+    assert.equal(compaction.usedTokens, 45_000);
+    assert.equal(compaction.tokenSource, "t3.contextUsage");
+    assert.equal(compaction.eligible, false);
+    assert.equal(compaction.reason, "already_compacted_in_session");
+
+    const outputOnly = res.find((x) => x.threadId === "t-output-only");
+    assert.equal(outputOnly.usedTokens, 180_000);
+    assert.equal(outputOnly.tokenSource, "t3.contextUsage");
+    assert.equal(outputOnly.eligible, true);
+
+    t3Db.close();
+    copilotDb.close();
+  });
 });
 
 describe("runSweep end-to-end with mocked CLI", () => {
@@ -788,19 +912,19 @@ describe("runSweep end-to-end with mocked CLI", () => {
     createT3Schema(t3Db);
     const nowIso = "2026-11-23T02:05:00.000Z";
     const nowMs = Date.parse(nowIso);
-    // Warm thread finished 15s ago (>=200k) -> eligible
+    // Warm thread finished 15s ago (>=150k) -> eligible
     seedCopilotThread(t3Db, {
       threadId: "t-fresh",
       completedAt: new Date(nowMs - 15_000).toISOString(),
       usedTokens: 280_000,
     });
-    // Warm thread finished 3m30s ago (>=200k) -> eligible
+    // Warm thread finished 3m30s ago (>=150k) -> eligible
     seedCopilotThread(t3Db, {
       threadId: "t-mid",
       completedAt: new Date(nowMs - 210_000).toISOString(),
       usedTokens: 350_000,
     });
-    // Too small (<200k) -> skipped
+    // Too small (<150k) -> skipped
     seedCopilotThread(t3Db, {
       threadId: "t-small",
       completedAt: new Date(nowMs - 30_000).toISOString(),

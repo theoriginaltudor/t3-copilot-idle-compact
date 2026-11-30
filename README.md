@@ -1,6 +1,6 @@
 # t3-copilot-idle-compact
 
-Automatically triggers `/compact` on idle **GitHub Copilot CLI** threads in **[T3 Code](https://t3.codes)** after **4 minutes of inactivity**—while the 5-minute prompt cache is still warm.
+Automatically triggers `/compact` on idle **GitHub Copilot CLI** threads in **[T3 Code](https://t3.codes)** after **3.5 minutes of inactivity**—while the 5-minute prompt cache is still warm.
 
 Zero external dependencies. Cross-platform (**macOS**, **Windows**, and **Linux**) using Node.js built-in `node:sqlite`.
 
@@ -8,7 +8,7 @@ Zero external dependencies. Cross-platform (**macOS**, **Windows**, and **Linux*
 
 ## Why This Exists
 
-When you keep long T3 Code threads (~200k–1M context) open and step away for >5 minutes (meetings, context-switching), the 5-minute prompt cache expires. Your very next message pays a massive **cold cache write** across the full context.
+When you keep long T3 Code threads (~150k–1M context) open and step away for >5 minutes (meetings, context-switching), the 5-minute prompt cache expires. Your very next message pays a massive **cold cache write** across the full context.
 
 - **Claude Code** already handles this natively (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` / T3 Code's built-in `IdleCompactionService`).
 - **GitHub Copilot CLI** only auto-compacts by context percentage (`80%` / `95%`), not on an idle timer—and T3 Code's built-in `IdleCompactionService` currently only targets `claudeAgent`.
@@ -21,11 +21,11 @@ When you keep long T3 Code threads (~200k–1M context) open and step away for >
 
 1. Polls T3 Code's local SQLite state (`~/.t3/userdata/statev2.sqlite`, opened strictly **read-only** and closed after each sweep so WAL checkpointing is never blocked).
 2. Auto-detects enabled GitHub Copilot CLI provider instances from `~/.t3/userdata/settings.json` (`acpRegistry` instances with `agentId: "github-copilot-cli"`, `copilot` executable, or Copilot instance ID).
-3. Reads context token usage from T3 Code's `provider_threads` (`contextUsage.usedTokens`) with automatic fallback to Copilot CLI's `~/.copilot/session-store.db` (`assistant_usage_events`, main-agent rows only).
+3. Prefers run-matched billed token counts from Copilot CLI's `~/.copilot/session-store.db` (`assistant_usage_events`, main-agent non-compaction rows) with automatic fallback to T3 Code's `provider_threads` (`contextUsage.usedTokens`) and `provider_turns`, avoiding T3 `contextUsage` undercounting on models like Gemini.
 4. Anchors the 5-minute prompt cache timer to the **start of the last LLM API request** (`created_at - duration_ms` from `assistant_usage_events`, covering post-tool-call requests and long response generation) with automatic fallback to T3 Code's `completed_at`.
 5. For each top-level Copilot thread, sends `/compact` via the official `t3 thread send <threadId> /compact` CLI **only if all guards pass**:
-   - Context size `>= 200,000` tokens (configurable; matches Claude Code's `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` default)
-   - Cache age **`4m00s`–`4m45s`** (`240s`–`285s`) since the start of the last API request — leaves headroom for dispatch and never compacts after the 5m cache has already gone cold (e.g., after sleep/restart)
+   - Context size `>= 150,000` tokens (configurable)
+   - Cache age **`3m30s`–`4m45s`** (`210s`–`285s`) since the start of the last API request — leaves headroom for dispatch and never compacts after the 5m cache has already gone cold (e.g., after sleep/restart)
    - Latest run is `completed` with no active, queued, or waiting runs
    - No pending approval/user-input requests, active subagents, or pending merge-backs (stale `turn_items` left in `running` state from completed or moved runs do not block compaction)
    - Not archived, deleted, settled, or snoozed
@@ -60,10 +60,10 @@ node ./bin/t3-copilot-idle-compact.mjs
 
 ### Before Sleep / On-Demand Compaction
 
-If you're about to close your laptop lid or put it to sleep right after finishing a big thread, the background timer won't run while the machine is asleep. Run `compact-now` to immediately compact every warm thread (`>= 200k` tokens and still under the 5-minute cache limit) in parallel and wait until finished:
+If you're about to close your laptop lid or put it to sleep right after finishing a big thread, the background timer won't run while the machine is asleep. Run `compact-now` to immediately compact every warm thread (`>= 150k` tokens and still under the 5-minute cache limit) in parallel and wait until finished:
 
 ```bash
-# Compact all warm threads >= 200k right now and wait until safe to sleep
+# Compact all warm threads >= 150k right now and wait until safe to sleep
 npm run compact-now
 # or: node ./bin/t3-copilot-idle-compact.mjs --now
 
@@ -92,7 +92,7 @@ Run in PowerShell:
 ```powershell
 .\scripts\install-windows.ps1
 # Custom threshold / window example:
-.\scripts\install-windows.ps1 -MinTokens 200000 -IdleMinSec 240 -IdleMaxSec 285 -PollSec 15
+.\scripts\install-windows.ps1 -MinTokens 150000 -IdleMinSec 210 -IdleMaxSec 285 -PollSec 15
 
 # View logs
 Get-Content "$env:LOCALAPPDATA\t3-copilot-idle-compact\watcher.log" -Wait
@@ -119,8 +119,8 @@ Every option can be passed as a CLI flag or environment variable:
 
 | Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--min-tokens <n>` | `T3_COMPACT_MIN_TOKENS` | `200000` | Minimum context tokens before compacting |
-| `--idle-min <sec>` | `T3_COMPACT_IDLE_MIN_SEC` | `240` | Minimum cache age in seconds (`4m00s` from last request start) |
+| `--min-tokens <n>` | `T3_COMPACT_MIN_TOKENS` | `150000` | Minimum context tokens before compacting |
+| `--idle-min <sec>` | `T3_COMPACT_IDLE_MIN_SEC` | `210` | Minimum cache age in seconds (`3m30s` from last request start) |
 | `--idle-max <sec>` | `T3_COMPACT_IDLE_MAX_SEC` | `285` | Maximum cache age in seconds (`4m45s`, skips cold cache) |
 | `--poll <sec>` | `T3_COMPACT_POLL_SEC` | `15` | Poll interval in seconds |
 | `--providers <csv>` | `T3_COMPACT_PROVIDERS` | auto | Comma-separated T3 `providerInstanceId`s to monitor |

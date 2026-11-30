@@ -17,8 +17,8 @@ import {
 const execFileAsync = promisify(execFile);
 
 export const DEFAULT_CONFIG = Object.freeze({
-  minTokens: 200_000,
-  idleMinSec: 240, // 4m00s from start of last LLM API request
+  minTokens: 150_000,
+  idleMinSec: 210, // 3m30s from start of last LLM API request
   idleMaxSec: 285, // 4m45s (leaves >=15s headroom before 5m00s prompt cache expiry)
   pollSec: 15,
   sendTimeoutMs: 30_000,
@@ -172,6 +172,7 @@ export function readCopilotLatestUsageEvent(copilotDb, nativeSessionId) {
 
     return {
       usedTokens: total > 0 ? total : null,
+      promptTokens,
       createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : null,
       durationMs,
       requestStartedAtMs,
@@ -197,6 +198,14 @@ function isUsageEventForRun(usageEvent, runStartMs, runEndMs) {
     return false;
   }
   return true;
+}
+
+function isCopilotUsageEventForLatestRun(copilotUsageEvent, latestRun, latestRunPayload) {
+  if (latestRun?.status !== "completed") return false;
+  const completedMs = parseUtcTimestampMs(latestRun?.completed_at);
+  if (!Number.isFinite(completedMs)) return false;
+  const runStartMs = parseUtcTimestampMs(latestRunPayload?.startedAt || latestRun?.requested_at);
+  return isUsageEventForRun(copilotUsageEvent, runStartMs, completedMs);
 }
 
 /**
@@ -234,11 +243,20 @@ function toFiniteNonNegInt(value) {
 
 /**
  * Resolve token count for a thread from:
- *   1. T3 Code's `orchestration_v2_projection_provider_threads.payload_json` (`contextUsage.usedTokens`)
- *   2. T3 Code's latest `orchestration_v2_projection_provider_turns.payload_json` (`tokenUsage.usedTokens`)
- *   3. Fallback to Copilot CLI's `session-store.db` (`assistant_usage_events`) via `nativeThreadRef.nativeId`
+ *   1. Run-matched, non-compaction billed usage from Copilot CLI's `session-store.db`
+ *      (`assistant_usage_events` with `promptTokens > 0`) — prevents T3's `contextUsage.usedTokens`
+ *      undercounting (7–12% lower on Gemini)
+ *   2. T3 Code's `orchestration_v2_projection_provider_threads.payload_json` (`contextUsage.usedTokens`)
+ *   3. T3 Code's latest `orchestration_v2_projection_provider_turns.payload_json` (`tokenUsage.usedTokens`)
+ *   4. Unmatched fallback to Copilot CLI's `session-store.db` (`assistant_usage_events`)
  */
-export function resolveThreadTokens(t3Db, copilotDb, providerThreadRow, preloadedUsageEvent = undefined) {
+export function resolveThreadTokens(
+  t3Db,
+  copilotDb,
+  providerThreadRow,
+  preloadedUsageEvent = undefined,
+  { latestRun = null, latestRunPayload = null } = {},
+) {
   if (!providerThreadRow) {
     return {
       usedTokens: null,
@@ -264,6 +282,22 @@ export function resolveThreadTokens(t3Db, copilotDb, providerThreadRow, preloade
 
   const ctxUsed = ptPayload?.contextUsage?.usedTokens;
   const ctxMax = ptPayload?.contextUsage?.maxTokens ?? null;
+
+  const matchedCopilotUsage =
+    copilotUsageEvent?.usedTokens != null &&
+    copilotUsageEvent.promptTokens > 0 &&
+    copilotUsageEvent.initiator !== "compaction" &&
+    isCopilotUsageEventForLatestRun(copilotUsageEvent, latestRun, latestRunPayload);
+
+  if (matchedCopilotUsage) {
+    return {
+      usedTokens: copilotUsageEvent.usedTokens,
+      maxTokens: ctxMax,
+      source: "copilot.sessionStore",
+      nativeSessionId,
+      copilotUsageEvent,
+    };
+  }
   if (typeof ctxUsed === "number" && Number.isFinite(ctxUsed) && ctxUsed > 0) {
     return {
       usedTokens: Math.floor(ctxUsed),
@@ -442,7 +476,10 @@ export function evaluateThreads({
         .get(activeProviderThreadId);
     }
 
-    const tokenInfo = resolveThreadTokens(t3Db, copilotDb, providerThreadRow);
+    const tokenInfo = resolveThreadTokens(t3Db, copilotDb, providerThreadRow, undefined, {
+      latestRun,
+      latestRunPayload,
+    });
     base.usedTokens = tokenInfo.usedTokens;
     base.maxTokens = tokenInfo.maxTokens;
     base.tokenSource = tokenInfo.source;
